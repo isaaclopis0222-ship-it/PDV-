@@ -105,7 +105,7 @@ class TursoCursor:
                 tbl, rest = m.group(1), m.group(2)
                 if tbl != "config_loja":
                     if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
-                        rest = re.sub(r"\bWHERE\b", f"WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE)
+                        rest = re.sub(r"\bWHERE\b", "WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE)
                         if re.search(r"\bORDER\s+BY\b", rest, re.IGNORECASE):
                             rest = re.sub(r"\bORDER\s+BY\b", ") ORDER BY", rest, count=1, flags=re.IGNORECASE)
                         else:
@@ -375,8 +375,7 @@ if not ativo:
         else:
             st.error("❌ Token inválido. Verifique o código informado.")
     st.stop()
-
-# --- CABEÇALHO DA LOJA E LOGOUT ---
+    # --- CABEÇALHO DA LOJA E LOGOUT ---
 top_l1, top_l2 = st.columns([4, 1])
 top_l1.caption(f"🏪 Loja: **{st.session_state.get('loja_nome_exibicao', st.session_state.loja_ativa)}**")
 if top_l2.button("🚪 Sair", use_container_width=True):
@@ -701,8 +700,9 @@ if menu == "💰 Frente de Caixa (Vender)":
                             novo_cli_nota = True
                         elif esc_n != "Selecione um cliente cadastrado...":
                             cliente_fiado_nota = esc_n
-permitir_falta = False
-                if falta_receber > 0:
+
+                    permitir_falta = False
+                    if falta_receber > 0:
                         permitir_falta = st.checkbox("Fechar nota mesmo faltando valor (cobrar saldo pendente depois)")
 
                     if st.button("✅ Finalizar Venda", type="primary", use_container_width=True):
@@ -766,6 +766,7 @@ permitir_falta = False
                             st.session_state.pgto_counter += 1
                             st.success(f"🎉 Venda fechada em {pagamento_resumo_db}! Total: R$ {total_final:.2f}" + (f" | Troco: R$ {troco_final:.2f}" if troco_final > 0 else ""))
                             st.rerun()
+
 # ==========================================
 # 2. PRODUTOS, ESTOQUE E MOVIMENTAÇÃO
 # ==========================================
@@ -955,8 +956,7 @@ elif menu == "📦 Produtos e Estoque":
             axis=1
         )
         st.dataframe(df_p_show[["Código", "nome", "Preço", "Tipo", "Estoque Atual"]], use_container_width=True, hide_index=True)
-
-# ==========================================
+        # ==========================================
 # 3. CADASTRO DE CLIENTES (FIADO)
 # ==========================================
 elif menu == "👤 Clientes (Fiado)":
@@ -1151,270 +1151,6 @@ elif menu == "🔐 Abertura / Fechamento de Caixa":
 
         df_vendas_turno = ler_df_turso("SELECT * FROM vendas WHERE caixa_id = ?", conn, params=(caixa_id,))
         df_movs_turno = ler_df_turso(
-            "SELECT id, tipo, valor, motivo, data_hora FROM movimentacoes_caixa WHERE caixa_id = ? ORDER BY id DESC",
-            conn, params=(caixa_id,)
-        )
-
-        st.markdown("---")
-        st.subheader("💸 Sangria e Reforço de Caixa")
-        tipo_mov = st.radio(
-            "Tipo de movimentação:",
-            ["Sangria (Retirada da gaveta)", "Reforço (Entrada na gaveta)"],
-            horizontal=True,
-            key="tipo_mov_caixa"
-        )
-        eh_sangria = tipo_mov.startswith("Sangria")
-
-        m_col1, m_col2 = st.columns([1, 2])
-        valor_mov = m_col1.number_input("Valor (R$):", min_value=0.01, value=10.0, step=1.0, key="val_mov_caixa")
-        if eh_sangria:
-            motivo_mov = m_col2.text_input(
-                "Motivo da sangria (Obrigatório):",
-                placeholder="Ex: Pagamento fornecedor, retirada para cofre...",
-                key="motivo_sangria"
-            )
-        else:
-            motivo_mov = m_col2.text_input(
-                "Motivo do reforço (Opcional):",
-                placeholder="Ex: Troco extra, moedas...",
-                key="motivo_reforco"
-            )
-
-        if st.button(
-            "➖ Registrar Sangria" if eh_sangria else "➕ Registrar Reforço",
-            use_container_width=True,
-            key="btn_reg_mov_caixa"
-        ):
-            if eh_sangria and not motivo_mov.strip():
-                st.error("🚫 Informe o motivo da sangria! Ele é obrigatório.")
-            else:
-                motivo_salvar = motivo_mov.strip() if motivo_mov.strip() else ("Sem motivo informado" if not eh_sangria else "")
-                c.execute(
-                    "INSERT INTO movimentacoes_caixa (caixa_id, tipo, valor, motivo, data_hora) VALUES (?, ?, ?, ?, ?)",
-                    (caixa_id, "SANGRIA" if eh_sangria else "REFORCO", round(float(valor_mov), 2), motivo_salvar, datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
-                )
-                conn.commit()
-                st.success(f"{'Sangria' if eh_sangria else 'Reforço'} de R$ {float(valor_mov):.2f} registrado!")
-                st.rerun()
-
-        if not df_movs_turno.empty:
-            st.write("**Sangrias e Reforços do Turno:**")
-            df_mov_show = df_movs_turno.copy()
-            df_mov_show["Tipo"] = df_mov_show["tipo"].apply(lambda t: "➖ Sangria" if t == "SANGRIA" else "➕ Reforço")
-            df_mov_show["Valor"] = df_mov_show.apply(
-                lambda r: f"-R$ {float(r['valor']):.2f}" if r["tipo"] == "SANGRIA" else f"+R$ {float(r['valor']):.2f}",
-                axis=1
-            )
-            st.dataframe(df_mov_show[["id", "data_hora", "Tipo", "Valor", "motivo"]], use_container_width=True, hide_index=True)
-
-        total_sangrias = float(df_movs_turno[df_movs_turno["tipo"] == "SANGRIA"]["valor"].sum()) if not df_movs_turno.empty else 0.0
-        total_reforcos = float(df_movs_turno[df_movs_turno["tipo"] == "REFORCO"]["valor"].sum()) if not df_movs_turno.empty else 0.0
-
-        st.markdown("---")
-        st.subheader("📊 Prévia / Relatório do Turno")
-
-        totais_reais = {k: 0.0 for k in FORMAS_PGTO}
-        total_trocos = 0.0
-        total_geral = 0.0
-        total_descontos = 0.0
-
-        if not df_vendas_turno.empty:
-            for _, v_row in df_vendas_turno.iterrows():
-                det = str(v_row.get("detalhes_pgto", "")).strip()
-                pag_simples = str(v_row.get("pagamento", "")).strip()
-                tot_v = float(v_row.get("total", 0.0))
-
-                if det:
-                    for parte in det.split("+"):
-                        m = re.search(r"^(Dinheiro|Pix|Cartão de Crédito|Cartão de Débito|Voucher|Fiado \(Crédito Loja\)).*?R\$\s*([\d.]+)", parte.strip())
-                        if m:
-                            forma_achada = m.group(1)
-                            val_achado = float(m.group(2))
-                            totais_reais[forma_achada] = round(totais_reais.get(forma_achada, 0.0) + val_achado, 2)
-                else:
-                    base_forma = re.sub(r"\s*\(\d+x\)$", "", pag_simples)
-                    if base_forma in totais_reais:
-                        totais_reais[base_forma] = round(totais_reais[base_forma] + tot_v, 2)
-
-            total_trocos = float(df_vendas_turno["troco"].sum()) if "troco" in df_vendas_turno.columns else 0.0
-            total_geral = float(df_vendas_turno["total"].sum())
-            total_descontos = float(df_vendas_turno["desconto"].sum()) if "desconto" in df_vendas_turno.columns else 0.0
-
-        troco_restante_gaveta = round(
-            float(val_abertura) + totais_reais["Dinheiro"] - total_trocos + total_reforcos - total_sangrias,
-            2
-        )
-
-        if df_vendas_turno.empty:
-            st.write("Nenhuma venda realizada neste caixa ainda.")
-        else:
-            st.write("**1. Relatório Venda por Venda:**")
-            cols_show = [c_name for c_name in ["id", "data_hora", "itens", "pagamento", "detalhes_pgto", "desconto", "troco", "cliente_fiado", "total"] if c_name in df_vendas_turno.columns]
-            st.dataframe(df_vendas_turno[cols_show], use_container_width=True, hide_index=True)
-
-        st.write("**2. Resumo Separado por Forma de Pagamento e Gaveta:**")
-        g1, g2, g3 = st.columns(3)
-        render_card_valor(g1, "💵 Troco / Dinheiro na Gaveta", f"R$ {troco_restante_gaveta:.2f}", "#4ADE80" if troco_restante_gaveta >= 0 else "#F87171")
-        render_card_valor(g2, "➖ Sangrias / ➕ Reforços", f"-R$ {total_sangrias:.2f} / +R$ {total_reforcos:.2f}", "#FACC15")
-        render_card_valor(g3, "📱 Pix", f"R$ {totais_reais['Pix']:.2f}")
-
-        g4, g5, g6 = st.columns(3)
-        render_card_valor(g4, "💳 Crédito + Débito", f"R$ {(totais_reais['Cartão de Crédito'] + totais_reais['Cartão de Débito']):.2f}")
-        render_card_valor(g5, "🎟️ Voucher", f"R$ {totais_reais['Voucher']:.2f}")
-        render_card_valor(g6, "📒 Fiado", f"R$ {totais_reais['Fiado (Crédito Loja)']:.2f}", "#FACC15")
-
-        st.caption(
-            f"Cálculo da gaveta: Troco inicial R$ {val_abertura:.2f} + Dinheiro vendas R$ {totais_reais['Dinheiro']:.2f} "
-            f"- Trocos dados R$ {total_trocos:.2f} + Reforços R$ {total_reforcos:.2f} - Sangrias R$ {total_sangrias:.2f} "
-            f"= R$ {troco_restante_gaveta:.2f}"
-        )
-
-        if not df_vendas_turno.empty:
-            st.markdown(f"### 💰 Total Geral de Vendas (Todas as Formas): R$ {total_geral:.2f}")
-            st.caption(f"Total em descontos no turno: R$ {total_descontos:.2f} | Total em trocos dados: R$ {total_trocos:.2f}")
-
-        st.markdown("---")
-        if st.button("🔴 FECHAR CAIXA E ENCERRAR TURNO", type="primary", use_container_width=True):
-            c.execute("UPDATE caixa SET status = 'FECHADO', data_fechamento = ? WHERE id = ?",
-                      (datetime.now().strftime("%d/%m/%Y %H:%M:%S"), caixa_id))
-            conn.commit()
-            st.success("🔒 Caixa fechado com sucesso! O relatório acima foi consolidado.")
-            st.balloons()
-
-# ==========================================
-# 7. RENOVAR TOKEN ANTECIPADAMENTE
-# ==========================================
-elif menu == "🔑 Renovar Token":
-    st.header("🔑 Licenciamento (30 Dias)")
-    st.write(f"**Seu Código de Instalação:** `{codigo_cli}`")
-    st.write(f"**Vencimento Atual:** {expira_dt.strftime('%d/%m/%Y %H:%M')}")
-
-    novo_token = st.number_input("Insira o Token mensal para adicionar +30 dias:", step=1, format="%d")
-    if st.button("Validar Token"):
-        if novo_token == token_correto:
-            nova_data = expira_dt + timedelta(days=30)
-            c.execute("UPDATE licenca SET expira_em = ? WHERE id = 1", (nova_data.strftime("%Y-%m-%d %H:%M:%S"),))
-            conn.commit()
-            st.success(f"✅ Renovado! Nova validade: {nova_data.strftime('%d/%m/%Y')}")
-        else:
-            st.error("❌ Token incorreto.")
-
-# ==========================================
-# BARRA DE NAVEGAÇÃO INFERIOR (PARA CELULAR)
-# ==========================================
-st.markdown("---")
-st.markdown(
-    f'<div class="barra-inferior-label">Navegação do Aplicativo • Válido até {expira_dt.strftime("%d/%m/%Y")} • Cód: {codigo_cli}</div>',
-    unsafe_allow_html=True
-)
-
-cols_nav = st.columns(len(ITENS_MENU))
-for i_nav, (rotulo_curto, nome_tela) in enumerate(ITENS_MENU):
-    tipo_btn = "primary" if menu == nome_tela else "secondary"
-    if cols_nav[i_nav].button(rotulo_curto, key=f"nav_bot_{i_nav}", type=tipo_btn, use_container_width=True):
-        st.session_state.menu_atual = nome_tela
-        st.rerun()
-# ==========================================
-# 5. RELATÓRIO MENSAL (TOP 5 / TOP 10 + TODOS)
-# ==========================================
-elif menu == "📊 Relatório Mensal":
-    st.header("📊 Relatório Mensal de Produtos")
-
-    df_vendas_all = pd.read_sql_query("SELECT * FROM vendas", conn)
-    if df_vendas_all.empty:
-        st.info("Nenhuma venda registrada até o momento para gerar relatório mensal.")
-    else:
-        df_vendas_all["dt_parsed"] = pd.to_datetime(df_vendas_all["data_hora"], format="%d/%m/%Y %H:%M:%S", errors="coerce")
-        df_vendas_all["mes_ano"] = df_vendas_all["dt_parsed"].dt.strftime("%m/%Y")
-        meses_disponiveis = sorted(df_vendas_all["mes_ano"].dropna().unique().tolist(), reverse=True)
-
-        col_r1, col_r2 = st.columns([1.5, 1])
-        mes_escolhido = col_r1.selectbox("Mês de referência:", meses_disponiveis)
-        qtd_ranking = col_r2.radio("Ranking:", ["Top 5", "Top 10"], horizontal=True)
-        limite_top = 5 if qtd_ranking == "Top 5" else 10
-
-        df_mes = df_vendas_all[df_vendas_all["mes_ano"] == mes_escolhido]
-
-        resumo_prod = {}
-        for _, v_row in df_mes.iterrows():
-            itens_txt = str(v_row.get("itens", ""))
-            total_v = float(v_row.get("total", 0.0))
-            partes_itens = [p.strip() for p in itens_txt.split(",") if p.strip()]
-            n_partes = max(1, len(partes_itens))
-            rateio_valor = total_v / n_partes
-
-            for p_str in partes_itens:
-                match = re.match(r"^(.*?)\s*\(([\d.]+)(kg|un)\)$", p_str)
-                if match:
-                    p_nome = match.group(1).strip()
-                    p_qtd = float(match.group(2))
-                    p_unid = match.group(3)
-                else:
-                    p_nome = p_str
-                    p_qtd = 1.0
-                    p_unid = "un"
-
-                if p_nome not in resumo_prod:
-                    resumo_prod[p_nome] = {"Produto": p_nome, "Qtd / Peso": 0.0, "Unid": p_unid, "Faturamento (R$)": 0.0}
-                resumo_prod[p_nome]["Qtd / Peso"] += p_qtd
-                resumo_prod[p_nome]["Faturamento (R$)"] += rateio_valor
-
-        if not resumo_prod:
-            st.warning("Sem itens detalhados neste mês.")
-        else:
-            df_rank = pd.DataFrame(list(resumo_prod.values())).sort_values(by="Faturamento (R$)", ascending=False).reset_index(drop=True)
-            df_rank["Posição"] = df_rank.index + 1
-            df_rank["Qtd / Peso Formatada"] = df_rank.apply(
-                lambda r: formatar_qtd(r["Qtd / Peso"], r["Unid"]),
-                axis=1
-            )
-            df_rank["Faturamento Formatado"] = df_rank["Faturamento (R$)"].apply(lambda v: f"R$ {v:.2f}")
-
-            st.subheader(f"🏆 {qtd_ranking} Produtos Mais Vendidos — {mes_escolhido}")
-            df_top = df_rank.head(limite_top)
-            st.dataframe(
-                df_top[["Posição", "Produto", "Qtd / Peso Formatada", "Faturamento Formatado"]],
-                use_container_width=True,
-                hide_index=True
-            )
-
-            if "ver_todos_prod" not in st.session_state:
-                st.session_state.ver_todos_prod = False
-
-            label_btn = "🔽 Ocultar Todos os Produtos" if st.session_state.ver_todos_prod else "📋 Ver Todos os Produtos Vendidos"
-            if st.button(label_btn, use_container_width=True):
-                st.session_state.ver_todos_prod = not st.session_state.ver_todos_prod
-                st.rerun()
-
-            if st.session_state.ver_todos_prod:
-                st.subheader(f"📦 Todos os Produtos Vendidos — {mes_escolhido} ({len(df_rank)} itens)")
-                st.dataframe(
-                    df_rank[["Posição", "Produto", "Qtd / Peso Formatada", "Faturamento Formatado"]],
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-# ==========================================
-# 6. ABERTURA, SANGRIA, REFORÇO E FECHAMENTO DE CAIXA
-# ==========================================
-elif menu == "🔐 Abertura / Fechamento de Caixa":
-    st.header("🔐 Gestão de Caixa")
-
-    if not caixa_aberto:
-        st.subheader("Abrir Novo Caixa")
-        valor_ini = st.number_input("Valor inicial em dinheiro (Troco na gaveta):", min_value=0.0, step=10.0)
-        if st.button("🟢 Abrir Caixa Agora", type="primary", use_container_width=True):
-            c.execute("INSERT INTO caixa (status, valor_abertura, data_abertura) VALUES ('ABERTO', ?, ?)",
-                      (valor_ini, datetime.now().strftime("%d/%m/%Y %H:%M:%S")))
-            conn.commit()
-            st.success("Caixa aberto com sucesso!")
-            st.rerun()
-    else:
-        caixa_id, val_abertura, dt_abertura = caixa_aberto
-        st.info(f"🟢 **Caixa #{caixa_id} está ABERTO** desde {dt_abertura} | Fundo de troco: R$ {val_abertura:.2f}")
-
-        df_vendas_turno = pd.read_sql_query("SELECT * FROM vendas WHERE caixa_id = ?", conn, params=(caixa_id,))
-        df_movs_turno = pd.read_sql_query(
             "SELECT id, tipo, valor, motivo, data_hora FROM movimentacoes_caixa WHERE caixa_id = ? ORDER BY id DESC",
             conn, params=(caixa_id,)
         )
