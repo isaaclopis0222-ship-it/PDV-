@@ -77,16 +77,18 @@ def _url_turso_https():
         return "https://" + url[len("libsql://"):]
     return url
 
+import concurrent.futures
+
 def _rodar_async(coro):
+    def _executar_em_thread():
+        return asyncio.run(coro)
+
     try:
-        loop = asyncio.get_event_loop()
-        if loop.is_closed():
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
+        asyncio.get_running_loop()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_executar_em_thread).result()
     except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-    return loop.run_until_complete(coro)
+        return asyncio.run(coro)
 
 class TursoCursor:
     def __init__(self, conn_turso, loja_id=None):
