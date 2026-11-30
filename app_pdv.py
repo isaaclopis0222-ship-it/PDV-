@@ -180,7 +180,7 @@ class TursoCursor:
             async with libsql_client.create_client(_url_turso_https(), auth_token=st.secrets["TURSO_AUTH_TOKEN"]) as client:
                 return await client.execute(s_prep, p_prep)
         res = _rodar_async(_run_q())
-        self._cols = [c_.name for c_ in res.columns]
+        self._cols = [c_.name if hasattr(c_, "name") else str(c_) for c_ in res.columns]
         self._rows = [tuple(r_) for r_ in res.rows]
         self.lastrowid = res.last_insert_rowid
         return self
@@ -236,7 +236,7 @@ if not st.session_state.loja_ativa:
                                 nome_exibicao TEXT,
                                 senha_hash TEXT
                             )''')
-            c_tmp.execute("SELECT nome_exibicao, senha_hash FROM config_loja WHERE loja_id = ?", (loja_id,))
+            self._cols = [c_.name if hasattr(c_, "name") else str(c_) for c_ in res.columns]
             reg = c_tmp.fetchone()
 
             if reg is None:
