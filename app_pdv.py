@@ -766,7 +766,6 @@ permitir_falta = False
                             st.session_state.pgto_counter += 1
                             st.success(f"🎉 Venda fechada em {pagamento_resumo_db}! Total: R$ {total_final:.2f}" + (f" | Troco: R$ {troco_final:.2f}" if troco_final > 0 else ""))
                             st.rerun()
-
 # ==========================================
 # 2. PRODUTOS, ESTOQUE E MOVIMENTAÇÃO
 # ==========================================
