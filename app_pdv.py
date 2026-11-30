@@ -184,7 +184,6 @@ class TursoCursor:
         self._rows = [tuple(r_) for r_ in res.rows]
         self.lastrowid = res.last_insert_rowid
         return self
-
     def fetchone(self):
         return self._rows[0] if self._rows else None
 
