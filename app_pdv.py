@@ -1,10 +1,11 @@
 import streamlit as st
-import sqlite3
 import pandas as pd
 from datetime import datetime, timedelta
 import random
 import re
 import hashlib
+import asyncio
+import libsql_client
 
 # --- CONFIGURAÇÃO DA PÁGINA (RESPONSIVA CELULAR E PC) ---
 st.set_page_config(page_title="PDV Pro", page_icon="🛒", layout="wide")
@@ -69,6 +70,147 @@ def sanitizar_loja(texto):
 def hash_senha(senha):
     return hashlib.sha256(senha.encode("utf-8")).hexdigest()
 
+# --- CAMADA DE CONEXÃO COM TURSO (LIBSQL) ---
+def _url_turso_https():
+    url = st.secrets["TURSO_DATABASE_URL"].strip()
+    if url.startswith("libsql://"):
+        return "https://" + url[len("libsql://"):]
+    return url
+
+def _rodar_async(coro):
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+    return loop.run_until_complete(coro)
+
+class TursoCursor:
+    def __init__(self, conn_turso, loja_id=None):
+        self._conn = conn_turso
+        self._loja_id = loja_id
+        self._rows = []
+        self._cols = []
+        self.lastrowid = None
+
+    def _preparar_sql(self, sql, params=()):
+        s = sql.strip()
+        p = list(params) if params else []
+        if self._loja_id:
+            if re.match(r"^SELECT\s+\*\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL):
+                m = re.match(r"^SELECT\s+\*\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
+                tbl, rest = m.group(1), m.group(2)
+                if tbl != "config_loja":
+                    if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
+                        rest = re.sub(r"\bWHERE\b", f"WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE)
+                        if re.search(r"\bORDER\s+BY\b", rest, re.IGNORECASE):
+                            rest = re.sub(r"\bORDER\s+BY\b", ") ORDER BY", rest, count=1, flags=re.IGNORECASE)
+                        else:
+                            rest = rest + ")"
+                    else:
+                        if re.search(r"\bORDER\s+BY\b", rest, re.IGNORECASE):
+                            rest = re.sub(r"\bORDER\s+BY\b", "WHERE loja_id = ? ORDER BY", rest, count=1, flags=re.IGNORECASE)
+                        else:
+                            rest = f"{rest} WHERE loja_id = ?"
+                    p = [self._loja_id] + p
+                    s = f"SELECT * FROM {tbl}{rest}"
+            elif re.match(r"^SELECT\s+(.*?)\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL):
+                m = re.match(r"^SELECT\s+(.*?)\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
+                cols_txt, tbl, rest = m.group(1), m.group(2), m.group(3)
+                if tbl != "config_loja":
+                    if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
+                        rest = re.sub(r"\bWHERE\b", "WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE)
+                        if re.search(r"\bORDER\s+BY\b", rest, re.IGNORECASE):
+                            rest = re.sub(r"\bORDER\s+BY\b", ") ORDER BY", rest, count=1, flags=re.IGNORECASE)
+                        else:
+                            rest = rest + ")"
+                    else:
+                        if re.search(r"\bORDER\s+BY\b", rest, re.IGNORECASE):
+                            rest = re.sub(r"\bORDER\s+BY\b", "WHERE loja_id = ? ORDER BY", rest, count=1, flags=re.IGNORECASE)
+                        else:
+                            rest = f"{rest} WHERE loja_id = ?"
+                    p = [self._loja_id] + p
+                    s = f"SELECT {cols_txt} FROM {tbl}{rest}"
+            elif re.match(r"^INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)", s, re.IGNORECASE | re.DOTALL):
+                m = re.match(r"^INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)", s, re.IGNORECASE | re.DOTALL)
+                or_ign, tbl, cols_str, vals_str = m.group(1) or "", m.group(2), m.group(3), m.group(4)
+                if tbl != "config_loja" and "loja_id" not in [c_.strip().lower() for c_ in cols_str.split(",")]:
+                    s = f"INSERT {or_ign}INTO {tbl} (loja_id, {cols_str}) VALUES (?, {vals_str})"
+                    p = [self._loja_id] + p
+            elif re.match(r"^UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+(.*)$", s, re.IGNORECASE | re.DOTALL):
+                m = re.match(r"^UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+(.*)$", s, re.IGNORECASE | re.DOTALL)
+                tbl, rest = m.group(1), m.group(2)
+                if tbl != "config_loja":
+                    if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
+                        rest = re.sub(r"\bWHERE\b", "WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE) + ")"
+                    else:
+                        rest = f"{rest} WHERE loja_id = ?"
+                    p = [self._loja_id] + p
+                    s = f"UPDATE {tbl} SET {rest}"
+            elif re.match(r"^DELETE\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL):
+                m = re.match(r"^DELETE\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
+                tbl, rest = m.group(1), m.group(2)
+                if tbl != "config_loja":
+                    if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
+                        rest = re.sub(r"\bWHERE\b", "WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE) + ")"
+                    else:
+                        rest = f"{rest} WHERE loja_id = ?"
+                    p = [self._loja_id] + p
+                    s = f"DELETE FROM {tbl}{rest}"
+        return s, p
+
+    def execute(self, sql, params=()):
+        s_clean = sql.strip()
+        if s_clean.upper().startswith("PRAGMA TABLE_INFO("):
+            m = re.match(r"^PRAGMA\s+TABLE_INFO\(([a-zA-Z0-9_]+)\)", s_clean, re.IGNORECASE)
+            tbl = m.group(1) if m else ""
+            async def _run_pragma():
+                async with libsql_client.create_client(_url_turso_https(), auth_token=st.secrets["TURSO_AUTH_TOKEN"]) as client:
+                    return await client.execute(f"PRAGMA table_info({tbl})")
+            res = _rodar_async(_run_pragma())
+            self._cols = [c_.name for c_ in res.columns]
+            self._rows = [tuple(r_) for r_ in res.rows]
+            return self
+
+        s_prep, p_prep = self._preparar_sql(sql, params)
+        async def _run_q():
+            async with libsql_client.create_client(_url_turso_https(), auth_token=st.secrets["TURSO_AUTH_TOKEN"]) as client:
+                return await client.execute(s_prep, p_prep)
+        res = _rodar_async(_run_q())
+        self._cols = [c_.name for c_ in res.columns]
+        self._rows = [tuple(r_) for r_ in res.rows]
+        self.lastrowid = res.last_insert_rowid
+        return self
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+class TursoConn:
+    def __init__(self, loja_id=None):
+        self._loja_id = loja_id
+
+    def cursor(self):
+        return TursoCursor(self, loja_id=self._loja_id)
+
+    def commit(self):
+        pass
+
+    def close(self):
+        pass
+
+def ler_df_turso(sql, conn_obj, params=()):
+    cur = conn_obj.cursor()
+    cur.execute(sql, params)
+    rows = cur.fetchall()
+    cols = cur._cols
+    return pd.DataFrame(rows, columns=cols)
+
 # --- TELA DE ACESSO POR LOJA (EVITA CRUZAMENTO DE DADOS ENTRE COMERCIANTES) ---
 if "loja_ativa" not in st.session_state:
     st.session_state.loja_ativa = ""
@@ -87,20 +229,19 @@ if not st.session_state.loja_ativa:
         elif not senha_input.strip() or len(senha_input.strip()) < 4:
             st.error("Digite uma senha com pelo menos 4 caracteres.")
         else:
-            db_path = f"pdv_{loja_id}.db"
-            conn_tmp = sqlite3.connect(db_path, check_same_thread=False)
+            conn_tmp = TursoConn()
             c_tmp = conn_tmp.cursor()
             c_tmp.execute('''CREATE TABLE IF NOT EXISTS config_loja (
-                                id INTEGER PRIMARY KEY,
+                                loja_id TEXT PRIMARY KEY,
                                 nome_exibicao TEXT,
                                 senha_hash TEXT
                             )''')
-            c_tmp.execute("SELECT nome_exibicao, senha_hash FROM config_loja WHERE id = 1")
+            c_tmp.execute("SELECT nome_exibicao, senha_hash FROM config_loja WHERE loja_id = ?", (loja_id,))
             reg = c_tmp.fetchone()
 
             if reg is None:
-                c_tmp.execute("INSERT INTO config_loja (id, nome_exibicao, senha_hash) VALUES (1, ?, ?)",
-                              (loja_input.strip(), hash_senha(senha_input.strip())))
+                c_tmp.execute("INSERT INTO config_loja (loja_id, nome_exibicao, senha_hash) VALUES (?, ?, ?)",
+                              (loja_id, loja_input.strip(), hash_senha(senha_input.strip())))
                 conn_tmp.commit()
                 conn_tmp.close()
                 st.session_state.loja_ativa = loja_id
@@ -117,20 +258,20 @@ if not st.session_state.loja_ativa:
                     st.error("❌ Senha incorreta para esta loja.")
     st.stop()
 
-# --- BANCO DE DADOS EXCLUSIVO DA LOJA LOGADA ---
-db_arquivo = f"pdv_{st.session_state.loja_ativa}.db"
-conn = sqlite3.connect(db_arquivo, check_same_thread=False)
+# --- BANCO DE DADOS NA NUVEM (TURSO) EXCLUSIVO DA LOJA LOGADA ---
+conn = TursoConn(loja_id=st.session_state.loja_ativa)
 c = conn.cursor()
 
 def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS licenca (
-                    id INTEGER PRIMARY KEY,
+                    loja_id TEXT PRIMARY KEY,
                     codigo_cliente INTEGER,
                     data_instalacao TEXT,
                     expira_em TEXT
                 )''')
     c.execute('''CREATE TABLE IF NOT EXISTS caixa (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    loja_id TEXT,
                     status TEXT,
                     valor_abertura REAL,
                     data_abertura TEXT,
@@ -138,6 +279,7 @@ def init_db():
                 )''')
     c.execute('''CREATE TABLE IF NOT EXISTS movimentacoes_caixa (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    loja_id TEXT,
                     caixa_id INTEGER,
                     tipo TEXT,
                     valor REAL,
@@ -146,6 +288,7 @@ def init_db():
                 )''')
     c.execute('''CREATE TABLE IF NOT EXISTS produtos (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    loja_id TEXT,
                     nome TEXT,
                     preco REAL,
                     por_peso INTEGER,
@@ -154,13 +297,16 @@ def init_db():
                 )''')
     c.execute('''CREATE TABLE IF NOT EXISTS clientes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    nome TEXT UNIQUE,
+                    loja_id TEXT,
+                    nome TEXT,
                     telefone TEXT,
                     observacao TEXT,
-                    data_cadastro TEXT
+                    data_cadastro TEXT,
+                    UNIQUE(loja_id, nome)
                 )''')
     c.execute('''CREATE TABLE IF NOT EXISTS vendas (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    loja_id TEXT,
                     caixa_id INTEGER,
                     itens TEXT,
                     subtotal REAL,
@@ -174,6 +320,7 @@ def init_db():
                 )''')
     c.execute('''CREATE TABLE IF NOT EXISTS fiado_pagamentos (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    loja_id TEXT,
                     cliente TEXT,
                     valor_pago REAL,
                     data_hora TEXT
@@ -190,20 +337,20 @@ def init_db():
         if col not in cols_vendas:
             c.execute(f"ALTER TABLE vendas ADD COLUMN {col} {col_def}")
 
-    c.execute("SELECT * FROM licenca")
+    c.execute("SELECT * FROM licenca WHERE loja_id = ?", (st.session_state.loja_ativa,))
     if not c.fetchone():
         codigo = random.randint(1000, 9999)
         hoje = datetime.now()
         expira = hoje + timedelta(days=3)
-        c.execute("INSERT INTO licenca (id, codigo_cliente, data_instalacao, expira_em) VALUES (1, ?, ?, ?)",
-                  (codigo, hoje.strftime("%Y-%m-%d %H:%M:%S"), expira.strftime("%Y-%m-%d %H:%M:%S")))
+        c.execute("INSERT INTO licenca (loja_id, codigo_cliente, data_instalacao, expira_em) VALUES (?, ?, ?, ?)",
+                  (st.session_state.loja_ativa, codigo, hoje.strftime("%Y-%m-%d %H:%M:%S"), expira.strftime("%Y-%m-%d %H:%M:%S")))
     conn.commit()
 
 init_db()
 
 # --- CONTROLE DE LICENÇA E TOKEN (3 DIAS GRÁTIS + RENOVAÇÃO 30 DIAS) ---
 def verificar_licenca():
-    c.execute("SELECT codigo_cliente, expira_em FROM licenca WHERE id = 1")
+    c.execute("SELECT codigo_cliente, expira_em FROM licenca WHERE loja_id = ?", (st.session_state.loja_ativa,))
     codigo_cliente, expira_str = c.fetchone()
     expira_dt = datetime.strptime(expira_str, "%Y-%m-%d %H:%M:%S")
     agora = datetime.now()
@@ -221,7 +368,7 @@ if not ativo:
     if st.button("Ativar Sistema (30 Dias)", use_container_width=True):
         if token_digitado == token_correto:
             nova_expiracao = datetime.now() + timedelta(days=30)
-            c.execute("UPDATE licenca SET expira_em = ? WHERE id = 1", (nova_expiracao.strftime("%Y-%m-%d %H:%M:%S"),))
+            c.execute("UPDATE licenca SET expira_em = ? WHERE loja_id = ?", (nova_expiracao.strftime("%Y-%m-%d %H:%M:%S"), st.session_state.loja_ativa))
             conn.commit()
             st.success("✅ Sistema ativado por mais 30 dias! Recarregando...")
             st.rerun()
@@ -295,7 +442,7 @@ if menu == "💰 Frente de Caixa (Vender)":
         if "pgto_counter" not in st.session_state:
             st.session_state.pgto_counter = 0
 
-        df_prod = pd.read_sql_query("SELECT * FROM produtos ORDER BY nome ASC", conn)
+        df_prod = ler_df_turso("SELECT * FROM produtos ORDER BY nome ASC", conn)
 
         if df_prod.empty:
             st.info("Nenhum produto cadastrado ainda. Cadastre na aba **📦 Estoque**.")
@@ -554,8 +701,7 @@ if menu == "💰 Frente de Caixa (Vender)":
                             novo_cli_nota = True
                         elif esc_n != "Selecione um cliente cadastrado...":
                             cliente_fiado_nota = esc_n
-
-                    permitir_falta = False
+permitir_falta = False
                     if falta_receber > 0:
                         permitir_falta = st.checkbox("Fechar nota mesmo faltando valor (cobrar saldo pendente depois)")
 
@@ -677,7 +823,7 @@ elif menu == "📦 Produtos e Estoque":
                     st.success(f"Produto '{nome_p}' cadastrado!")
                     st.rerun()
 
-    df_p = pd.read_sql_query("SELECT id, nome, preco, por_peso, controlar_estoque, estoque FROM produtos ORDER BY id ASC", conn)
+    df_p = ler_df_turso("SELECT id, nome, preco, por_peso, controlar_estoque, estoque FROM produtos ORDER BY id ASC", conn)
 
     if not df_p.empty:
         st.markdown("---")
@@ -839,7 +985,7 @@ elif menu == "👤 Clientes (Fiado)":
                     st.rerun()
 
     st.subheader("📋 Lista de Clientes Cadastrados")
-    df_cli = pd.read_sql_query("SELECT id, nome, telefone, observacao, data_cadastro FROM clientes ORDER BY nome ASC", conn)
+    df_cli = ler_df_turso("SELECT id, nome, telefone, observacao, data_cadastro FROM clientes ORDER BY nome ASC", conn)
     if df_cli.empty:
         st.info("Nenhum cliente cadastrado ainda.")
     else:
@@ -859,11 +1005,11 @@ elif menu == "📒 Controle de Fiado":
     else:
         cliente_busca = st.selectbox("Selecione ou pesquise o nome do cliente:", clientes)
 
-        df_compras = pd.read_sql_query(
+        df_compras = ler_df_turso(
             "SELECT id, data_hora, itens, total, detalhes_pgto FROM vendas WHERE cliente_fiado = ? AND cliente_fiado != ''",
             conn, params=(cliente_busca,)
         )
-        df_pgtos = pd.read_sql_query(
+        df_pgtos = ler_df_turso(
             "SELECT data_hora, valor_pago FROM fiado_pagamentos WHERE cliente = ?",
             conn, params=(cliente_busca,)
         )
@@ -905,6 +1051,270 @@ elif menu == "📒 Controle de Fiado":
                 st.success(f"Pagamento de R$ {val_abater:.2f} registrado para {cliente_busca}!")
                 st.rerun()
 
+# ==========================================
+# 5. RELATÓRIO MENSAL (TOP 5 / TOP 10 + TODOS)
+# ==========================================
+elif menu == "📊 Relatório Mensal":
+    st.header("📊 Relatório Mensal de Produtos")
+
+    df_vendas_all = ler_df_turso("SELECT * FROM vendas", conn)
+    if df_vendas_all.empty:
+        st.info("Nenhuma venda registrada até o momento para gerar relatório mensal.")
+    else:
+        df_vendas_all["dt_parsed"] = pd.to_datetime(df_vendas_all["data_hora"], format="%d/%m/%Y %H:%M:%S", errors="coerce")
+        df_vendas_all["mes_ano"] = df_vendas_all["dt_parsed"].dt.strftime("%m/%Y")
+        meses_disponiveis = sorted(df_vendas_all["mes_ano"].dropna().unique().tolist(), reverse=True)
+
+        col_r1, col_r2 = st.columns([1.5, 1])
+        mes_escolhido = col_r1.selectbox("Mês de referência:", meses_disponiveis)
+        qtd_ranking = col_r2.radio("Ranking:", ["Top 5", "Top 10"], horizontal=True)
+        limite_top = 5 if qtd_ranking == "Top 5" else 10
+
+        df_mes = df_vendas_all[df_vendas_all["mes_ano"] == mes_escolhido]
+
+        resumo_prod = {}
+        for _, v_row in df_mes.iterrows():
+            itens_txt = str(v_row.get("itens", ""))
+            total_v = float(v_row.get("total", 0.0))
+            partes_itens = [p.strip() for p in itens_txt.split(",") if p.strip()]
+            n_partes = max(1, len(partes_itens))
+            rateio_valor = total_v / n_partes
+
+            for p_str in partes_itens:
+                match = re.match(r"^(.*?)\s*\(([\d.]+)(kg|un)\)$", p_str)
+                if match:
+                    p_nome = match.group(1).strip()
+                    p_qtd = float(match.group(2))
+                    p_unid = match.group(3)
+                else:
+                    p_nome = p_str
+                    p_qtd = 1.0
+                    p_unid = "un"
+
+                if p_nome not in resumo_prod:
+                    resumo_prod[p_nome] = {"Produto": p_nome, "Qtd / Peso": 0.0, "Unid": p_unid, "Faturamento (R$)": 0.0}
+                resumo_prod[p_nome]["Qtd / Peso"] += p_qtd
+                resumo_prod[p_nome]["Faturamento (R$)"] += rateio_valor
+
+        if not resumo_prod:
+            st.warning("Sem itens detalhados neste mês.")
+        else:
+            df_rank = pd.DataFrame(list(resumo_prod.values())).sort_values(by="Faturamento (R$)", ascending=False).reset_index(drop=True)
+            df_rank["Posição"] = df_rank.index + 1
+            df_rank["Qtd / Peso Formatada"] = df_rank.apply(
+                lambda r: formatar_qtd(r["Qtd / Peso"], r["Unid"]),
+                axis=1
+            )
+            df_rank["Faturamento Formatado"] = df_rank["Faturamento (R$)"].apply(lambda v: f"R$ {v:.2f}")
+
+            st.subheader(f"🏆 {qtd_ranking} Produtos Mais Vendidos — {mes_escolhido}")
+            df_top = df_rank.head(limite_top)
+            st.dataframe(
+                df_top[["Posição", "Produto", "Qtd / Peso Formatada", "Faturamento Formatado"]],
+                use_container_width=True,
+                hide_index=True
+            )
+
+            if "ver_todos_prod" not in st.session_state:
+                st.session_state.ver_todos_prod = False
+
+            label_btn = "🔽 Ocultar Todos os Produtos" if st.session_state.ver_todos_prod else "📋 Ver Todos os Produtos Vendidos"
+            if st.button(label_btn, use_container_width=True):
+                st.session_state.ver_todos_prod = not st.session_state.ver_todos_prod
+                st.rerun()
+
+            if st.session_state.ver_todos_prod:
+                st.subheader(f"📦 Todos os Produtos Vendidos — {mes_escolhido} ({len(df_rank)} itens)")
+                st.dataframe(
+                    df_rank[["Posição", "Produto", "Qtd / Peso Formatada", "Faturamento Formatado"]],
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+# ==========================================
+# 6. ABERTURA, SANGRIA, REFORÇO E FECHAMENTO DE CAIXA
+# ==========================================
+elif menu == "🔐 Abertura / Fechamento de Caixa":
+    st.header("🔐 Gestão de Caixa")
+
+    if not caixa_aberto:
+        st.subheader("Abrir Novo Caixa")
+        valor_ini = st.number_input("Valor inicial em dinheiro (Troco na gaveta):", min_value=0.0, step=10.0)
+        if st.button("🟢 Abrir Caixa Agora", type="primary", use_container_width=True):
+            c.execute("INSERT INTO caixa (status, valor_abertura, data_abertura) VALUES ('ABERTO', ?, ?)",
+                      (valor_ini, datetime.now().strftime("%d/%m/%Y %H:%M:%S")))
+            conn.commit()
+            st.success("Caixa aberto com sucesso!")
+            st.rerun()
+    else:
+        caixa_id, val_abertura, dt_abertura = caixa_aberto
+        st.info(f"🟢 **Caixa #{caixa_id} está ABERTO** desde {dt_abertura} | Fundo de troco: R$ {val_abertura:.2f}")
+
+        df_vendas_turno = ler_df_turso("SELECT * FROM vendas WHERE caixa_id = ?", conn, params=(caixa_id,))
+        df_movs_turno = ler_df_turso(
+            "SELECT id, tipo, valor, motivo, data_hora FROM movimentacoes_caixa WHERE caixa_id = ? ORDER BY id DESC",
+            conn, params=(caixa_id,)
+        )
+
+        st.markdown("---")
+        st.subheader("💸 Sangria e Reforço de Caixa")
+        tipo_mov = st.radio(
+            "Tipo de movimentação:",
+            ["Sangria (Retirada da gaveta)", "Reforço (Entrada na gaveta)"],
+            horizontal=True,
+            key="tipo_mov_caixa"
+        )
+        eh_sangria = tipo_mov.startswith("Sangria")
+
+        m_col1, m_col2 = st.columns([1, 2])
+        valor_mov = m_col1.number_input("Valor (R$):", min_value=0.01, value=10.0, step=1.0, key="val_mov_caixa")
+        if eh_sangria:
+            motivo_mov = m_col2.text_input(
+                "Motivo da sangria (Obrigatório):",
+                placeholder="Ex: Pagamento fornecedor, retirada para cofre...",
+                key="motivo_sangria"
+            )
+        else:
+            motivo_mov = m_col2.text_input(
+                "Motivo do reforço (Opcional):",
+                placeholder="Ex: Troco extra, moedas...",
+                key="motivo_reforco"
+            )
+
+        if st.button(
+            "➖ Registrar Sangria" if eh_sangria else "➕ Registrar Reforço",
+            use_container_width=True,
+            key="btn_reg_mov_caixa"
+        ):
+            if eh_sangria and not motivo_mov.strip():
+                st.error("🚫 Informe o motivo da sangria! Ele é obrigatório.")
+            else:
+                motivo_salvar = motivo_mov.strip() if motivo_mov.strip() else ("Sem motivo informado" if not eh_sangria else "")
+                c.execute(
+                    "INSERT INTO movimentacoes_caixa (caixa_id, tipo, valor, motivo, data_hora) VALUES (?, ?, ?, ?, ?)",
+                    (caixa_id, "SANGRIA" if eh_sangria else "REFORCO", round(float(valor_mov), 2), motivo_salvar, datetime.now().strftime("%d/%m/%Y %H:%M:%S"))
+                )
+                conn.commit()
+                st.success(f"{'Sangria' if eh_sangria else 'Reforço'} de R$ {float(valor_mov):.2f} registrado!")
+                st.rerun()
+
+        if not df_movs_turno.empty:
+            st.write("**Sangrias e Reforços do Turno:**")
+            df_mov_show = df_movs_turno.copy()
+            df_mov_show["Tipo"] = df_mov_show["tipo"].apply(lambda t: "➖ Sangria" if t == "SANGRIA" else "➕ Reforço")
+            df_mov_show["Valor"] = df_mov_show.apply(
+                lambda r: f"-R$ {float(r['valor']):.2f}" if r["tipo"] == "SANGRIA" else f"+R$ {float(r['valor']):.2f}",
+                axis=1
+            )
+            st.dataframe(df_mov_show[["id", "data_hora", "Tipo", "Valor", "motivo"]], use_container_width=True, hide_index=True)
+
+        total_sangrias = float(df_movs_turno[df_movs_turno["tipo"] == "SANGRIA"]["valor"].sum()) if not df_movs_turno.empty else 0.0
+        total_reforcos = float(df_movs_turno[df_movs_turno["tipo"] == "REFORCO"]["valor"].sum()) if not df_movs_turno.empty else 0.0
+
+        st.markdown("---")
+        st.subheader("📊 Prévia / Relatório do Turno")
+
+        totais_reais = {k: 0.0 for k in FORMAS_PGTO}
+        total_trocos = 0.0
+        total_geral = 0.0
+        total_descontos = 0.0
+
+        if not df_vendas_turno.empty:
+            for _, v_row in df_vendas_turno.iterrows():
+                det = str(v_row.get("detalhes_pgto", "")).strip()
+                pag_simples = str(v_row.get("pagamento", "")).strip()
+                tot_v = float(v_row.get("total", 0.0))
+
+                if det:
+                    for parte in det.split("+"):
+                        m = re.search(r"^(Dinheiro|Pix|Cartão de Crédito|Cartão de Débito|Voucher|Fiado \(Crédito Loja\)).*?R\$\s*([\d.]+)", parte.strip())
+                        if m:
+                            forma_achada = m.group(1)
+                            val_achado = float(m.group(2))
+                            totais_reais[forma_achada] = round(totais_reais.get(forma_achada, 0.0) + val_achado, 2)
+                else:
+                    base_forma = re.sub(r"\s*\(\d+x\)$", "", pag_simples)
+                    if base_forma in totais_reais:
+                        totais_reais[base_forma] = round(totais_reais[base_forma] + tot_v, 2)
+
+            total_trocos = float(df_vendas_turno["troco"].sum()) if "troco" in df_vendas_turno.columns else 0.0
+            total_geral = float(df_vendas_turno["total"].sum())
+            total_descontos = float(df_vendas_turno["desconto"].sum()) if "desconto" in df_vendas_turno.columns else 0.0
+
+        troco_restante_gaveta = round(
+            float(val_abertura) + totais_reais["Dinheiro"] - total_trocos + total_reforcos - total_sangrias,
+            2
+        )
+
+        if df_vendas_turno.empty:
+            st.write("Nenhuma venda realizada neste caixa ainda.")
+        else:
+            st.write("**1. Relatório Venda por Venda:**")
+            cols_show = [c_name for c_name in ["id", "data_hora", "itens", "pagamento", "detalhes_pgto", "desconto", "troco", "cliente_fiado", "total"] if c_name in df_vendas_turno.columns]
+            st.dataframe(df_vendas_turno[cols_show], use_container_width=True, hide_index=True)
+
+        st.write("**2. Resumo Separado por Forma de Pagamento e Gaveta:**")
+        g1, g2, g3 = st.columns(3)
+        render_card_valor(g1, "💵 Troco / Dinheiro na Gaveta", f"R$ {troco_restante_gaveta:.2f}", "#4ADE80" if troco_restante_gaveta >= 0 else "#F87171")
+        render_card_valor(g2, "➖ Sangrias / ➕ Reforços", f"-R$ {total_sangrias:.2f} / +R$ {total_reforcos:.2f}", "#FACC15")
+        render_card_valor(g3, "📱 Pix", f"R$ {totais_reais['Pix']:.2f}")
+
+        g4, g5, g6 = st.columns(3)
+        render_card_valor(g4, "💳 Crédito + Débito", f"R$ {(totais_reais['Cartão de Crédito'] + totais_reais['Cartão de Débito']):.2f}")
+        render_card_valor(g5, "🎟️ Voucher", f"R$ {totais_reais['Voucher']:.2f}")
+        render_card_valor(g6, "📒 Fiado", f"R$ {totais_reais['Fiado (Crédito Loja)']:.2f}", "#FACC15")
+
+        st.caption(
+            f"Cálculo da gaveta: Troco inicial R$ {val_abertura:.2f} + Dinheiro vendas R$ {totais_reais['Dinheiro']:.2f} "
+            f"- Trocos dados R$ {total_trocos:.2f} + Reforços R$ {total_reforcos:.2f} - Sangrias R$ {total_sangrias:.2f} "
+            f"= R$ {troco_restante_gaveta:.2f}"
+        )
+
+        if not df_vendas_turno.empty:
+            st.markdown(f"### 💰 Total Geral de Vendas (Todas as Formas): R$ {total_geral:.2f}")
+            st.caption(f"Total em descontos no turno: R$ {total_descontos:.2f} | Total em trocos dados: R$ {total_trocos:.2f}")
+
+        st.markdown("---")
+        if st.button("🔴 FECHAR CAIXA E ENCERRAR TURNO", type="primary", use_container_width=True):
+            c.execute("UPDATE caixa SET status = 'FECHADO', data_fechamento = ? WHERE id = ?",
+                      (datetime.now().strftime("%d/%m/%Y %H:%M:%S"), caixa_id))
+            conn.commit()
+            st.success("🔒 Caixa fechado com sucesso! O relatório acima foi consolidado.")
+            st.balloons()
+
+# ==========================================
+# 7. RENOVAR TOKEN ANTECIPADAMENTE
+# ==========================================
+elif menu == "🔑 Renovar Token":
+    st.header("🔑 Licenciamento (30 Dias)")
+    st.write(f"**Seu Código de Instalação:** `{codigo_cli}`")
+    st.write(f"**Vencimento Atual:** {expira_dt.strftime('%d/%m/%Y %H:%M')}")
+
+    novo_token = st.number_input("Insira o Token mensal para adicionar +30 dias:", step=1, format="%d")
+    if st.button("Validar Token"):
+        if novo_token == token_correto:
+            nova_data = expira_dt + timedelta(days=30)
+            c.execute("UPDATE licenca SET expira_em = ? WHERE id = 1", (nova_data.strftime("%Y-%m-%d %H:%M:%S"),))
+            conn.commit()
+            st.success(f"✅ Renovado! Nova validade: {nova_data.strftime('%d/%m/%Y')}")
+        else:
+            st.error("❌ Token incorreto.")
+
+# ==========================================
+# BARRA DE NAVEGAÇÃO INFERIOR (PARA CELULAR)
+# ==========================================
+st.markdown("---")
+st.markdown(
+    f'<div class="barra-inferior-label">Navegação do Aplicativo • Válido até {expira_dt.strftime("%d/%m/%Y")} • Cód: {codigo_cli}</div>',
+    unsafe_allow_html=True
+)
+
+cols_nav = st.columns(len(ITENS_MENU))
+for i_nav, (rotulo_curto, nome_tela) in enumerate(ITENS_MENU):
+    tipo_btn = "primary" if menu == nome_tela else "secondary"
+    if cols_nav[i_nav].button(rotulo_curto, key=f"nav_bot_{i_nav}", type=tipo_btn, use_container_width=True):
+        st.session_state.menu_atual = nome_tela
+        st.rerun()
 # ==========================================
 # 5. RELATÓRIO MENSAL (TOP 5 / TOP 10 + TODOS)
 # ==========================================
