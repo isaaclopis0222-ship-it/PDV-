@@ -702,7 +702,7 @@ if menu == "💰 Frente de Caixa (Vender)":
                         elif esc_n != "Selecione um cliente cadastrado...":
                             cliente_fiado_nota = esc_n
 permitir_falta = False
-                if falta_receber > 0:
+                    if falta_receber > 0:
                         permitir_falta = st.checkbox("Fechar nota mesmo faltando valor (cobrar saldo pendente depois)")
 
                     if st.button("✅ Finalizar Venda", type="primary", use_container_width=True):
