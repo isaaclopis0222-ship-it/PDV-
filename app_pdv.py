@@ -171,7 +171,7 @@ class TursoCursor:
                 async with libsql_client.create_client(_url_turso_https(), auth_token=st.secrets["TURSO_AUTH_TOKEN"]) as client:
                     return await client.execute(f"PRAGMA table_info({tbl})")
             res = _rodar_async(_run_pragma())
-            self._cols = [c_.name for c_ in res.columns]
+            self._cols = [c_.name if hasattr(c_, "name") else str(c_) for c_ in res.columns]
             self._rows = [tuple(r_) for r_ in res.rows]
             return self
 
