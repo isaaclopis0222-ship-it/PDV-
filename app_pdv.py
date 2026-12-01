@@ -370,9 +370,29 @@ def init_db():
                   (st.session_state.loja_ativa, codigo, hoje.strftime("%Y-%m-%d %H:%M:%S"), expira.strftime("%Y-%m-%d %H:%M:%S")))
     conn.commit()
 
-init_db()
+def verificar_licenca():
+    c.execute("SELECT codigo_cliente, expira_em FROM licenca WHERE loja_id = ?", (st.session_state.loja_ativa,))
+    row = c.fetchone()
+    if not row:
+        codigo = random.randint(1000, 9999)
+        hoje = datetime.now()
+        expira = hoje + timedelta(days=3)
+        c.execute(
+            "INSERT INTO licenca (loja_id, codigo_cliente, data_instalacao, expira_em) VALUES (?, ?, ?, ?)",
+            (st.session_state.loja_ativa, codigo, hoje.strftime("%Y-%m-%d %H:%M:%S"), expira.strftime("%Y-%m-%d %H:%M:%S"))
+        )
+        conn.commit()
+        codigo_cliente = codigo
+        expira_dt = expira
+    else:
+        codigo_cliente, expira_str = row
+        expira_dt = datetime.strptime(expira_str, "%Y-%m-%d %H:%M:%S")
 
-# --- CONTROLE DE LICENÇA E TOKEN (3 DIAS GRÁTIS + RENOVAÇÃO 30 DIAS) ---
+    agora = datetime.now()
+    dias_restantes = (expira_dt - agora).days
+    token_esperado = codigo_cliente + (agora.month * 1000) + 30
+    return agora <= expira_dt, codigo_cliente, expira_dt, dias_restantes, token_esperado
+
 chave_sessao_loja = st.session_state.loja_ativa
 
 if st.session_state.get("init_db_loja") != chave_sessao_loja:
@@ -385,8 +405,6 @@ if st.session_state.get("licenca_loja") != chave_sessao_loja:
 
 ativo, codigo_cli, expira_dt, dias_rest, token_correto = st.session_state["licenca_dados"]
 
-ativo, codigo_cli, expira_dt, dias_rest, token_correto = verificar_licenca()
-
 if not ativo:
     st.error("🔒 Seu período de teste de 3 dias ou sua assinatura de 30 dias expirou!")
     st.info(f"Envie este **Código de Instalação** para o suporte liberar mais 30 dias: **`{codigo_cli}`**")
@@ -397,6 +415,7 @@ if not ativo:
             nova_expiracao = datetime.now() + timedelta(days=30)
             c.execute("UPDATE licenca SET expira_em = ? WHERE loja_id = ?", (nova_expiracao.strftime("%Y-%m-%d %H:%M:%S"), st.session_state.loja_ativa))
             conn.commit()
+            st.session_state["licenca_dados"] = verificar_licenca()
             st.success("✅ Sistema ativado por mais 30 dias! Recarregando...")
             st.rerun()
         else:
@@ -451,7 +470,6 @@ def formatar_qtd(qtd_val, unid):
     if float(qtd_val).is_integer():
         return f"{int(round(float(qtd_val)))} un"
     return f"{float(qtd_val):.2f} un"
-
 # ==========================================
 # 1. FRENTE DE CAIXA (VENDER)
 # ==========================================
