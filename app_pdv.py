@@ -5,6 +5,7 @@ import random
 import re
 import hashlib
 import asyncio
+import concurrent.futures
 import libsql_client
 
 # --- CONFIGURAÇÃO DA PÁGINA (RESPONSIVA CELULAR E PC) ---
@@ -70,25 +71,41 @@ def sanitizar_loja(texto):
 def hash_senha(senha):
     return hashlib.sha256(senha.encode("utf-8")).hexdigest()
 
-# --- CAMADA DE CONEXÃO COM TURSO (LIBSQL) ---
+# --- CAMADA DE CONEXÃO COM TURSO (LIBSQL - PERSISTÊNCIA DEFINITIVA NA NUVEM) ---
 def _url_turso_https():
-    url = st.secrets["TURSO_DATABASE_URL"].strip()
+    url = str(st.secrets["TURSO_DATABASE_URL"]).strip()
     if url.startswith("libsql://"):
         return "https://" + url[len("libsql://"):]
     return url
 
-import concurrent.futures
+def _token_turso():
+    return str(st.secrets["TURSO_AUTH_TOKEN"]).strip()
 
 def _rodar_async(coro):
-    def _executar_em_thread():
-        return asyncio.run(coro)
+    def _executar_novo_loop():
+        novo_loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(novo_loop)
+            return novo_loop.run_until_complete(coro)
+        finally:
+            novo_loop.close()
 
     try:
         asyncio.get_running_loop()
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(_executar_em_thread).result()
+            return pool.submit(_executar_novo_loop).result()
     except RuntimeError:
-        return asyncio.run(coro)
+        return _executar_novo_loop()
+
+def _extrair_nomes_colunas(res):
+    cols_raw = getattr(res, "columns", None) or []
+    nomes = []
+    for col in cols_raw:
+        if hasattr(col, "name"):
+            nomes.append(str(col.name))
+        else:
+            nomes.append(str(col))
+    return nomes
 
 class TursoCursor:
     def __init__(self, conn_turso, loja_id=None):
@@ -102,9 +119,14 @@ class TursoCursor:
         s = sql.strip()
         p = list(params) if params else []
         if self._loja_id:
-            if re.match(r"^SELECT\s+\*\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL):
-                m = re.match(r"^SELECT\s+\*\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
-                tbl, rest = m.group(1), m.group(2)
+            m_sel_all = re.match(r"^SELECT\s+\*\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
+            m_sel_cols = re.match(r"^SELECT\s+(.*?)\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
+            m_ins = re.match(r"^INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)", s, re.IGNORECASE | re.DOTALL)
+            m_upd = re.match(r"^UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+(.*)$", s, re.IGNORECASE | re.DOTALL)
+            m_del = re.match(r"^DELETE\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
+
+            if m_sel_all:
+                tbl, rest = m_sel_all.group(1), m_sel_all.group(2)
                 if tbl != "config_loja":
                     if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
                         rest = re.sub(r"\bWHERE\b", "WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE)
@@ -119,9 +141,8 @@ class TursoCursor:
                             rest = f"{rest} WHERE loja_id = ?"
                     p = [self._loja_id] + p
                     s = f"SELECT * FROM {tbl}{rest}"
-            elif re.match(r"^SELECT\s+(.*?)\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL):
-                m = re.match(r"^SELECT\s+(.*?)\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
-                cols_txt, tbl, rest = m.group(1), m.group(2), m.group(3)
+            elif m_sel_cols:
+                cols_txt, tbl, rest = m_sel_cols.group(1), m_sel_cols.group(2), m_sel_cols.group(3)
                 if tbl != "config_loja":
                     if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
                         rest = re.sub(r"\bWHERE\b", "WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE)
@@ -136,15 +157,13 @@ class TursoCursor:
                             rest = f"{rest} WHERE loja_id = ?"
                     p = [self._loja_id] + p
                     s = f"SELECT {cols_txt} FROM {tbl}{rest}"
-            elif re.match(r"^INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)", s, re.IGNORECASE | re.DOTALL):
-                m = re.match(r"^INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)", s, re.IGNORECASE | re.DOTALL)
-                or_ign, tbl, cols_str, vals_str = m.group(1) or "", m.group(2), m.group(3), m.group(4)
+            elif m_ins:
+                or_ign, tbl, cols_str, vals_str = m_ins.group(1) or "", m_ins.group(2), m_ins.group(3), m_ins.group(4)
                 if tbl != "config_loja" and "loja_id" not in [c_.strip().lower() for c_ in cols_str.split(",")]:
                     s = f"INSERT {or_ign}INTO {tbl} (loja_id, {cols_str}) VALUES (?, {vals_str})"
                     p = [self._loja_id] + p
-            elif re.match(r"^UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+(.*)$", s, re.IGNORECASE | re.DOTALL):
-                m = re.match(r"^UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+(.*)$", s, re.IGNORECASE | re.DOTALL)
-                tbl, rest = m.group(1), m.group(2)
+            elif m_upd:
+                tbl, rest = m_upd.group(1), m_upd.group(2)
                 if tbl != "config_loja":
                     if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
                         rest = re.sub(r"\bWHERE\b", "WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE) + ")"
@@ -152,9 +171,8 @@ class TursoCursor:
                         rest = f"{rest} WHERE loja_id = ?"
                     p = [self._loja_id] + p
                     s = f"UPDATE {tbl} SET {rest}"
-            elif re.match(r"^DELETE\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL):
-                m = re.match(r"^DELETE\s+FROM\s+([a-zA-Z0-9_]+)(.*)$", s, re.IGNORECASE | re.DOTALL)
-                tbl, rest = m.group(1), m.group(2)
+            elif m_del:
+                tbl, rest = m_del.group(1), m_del.group(2)
                 if tbl != "config_loja":
                     if re.search(r"\bWHERE\b", rest, re.IGNORECASE):
                         rest = re.sub(r"\bWHERE\b", "WHERE loja_id = ? AND (", rest, count=1, flags=re.IGNORECASE) + ")"
@@ -169,23 +187,28 @@ class TursoCursor:
         if s_clean.upper().startswith("PRAGMA TABLE_INFO("):
             m = re.match(r"^PRAGMA\s+TABLE_INFO\(([a-zA-Z0-9_]+)\)", s_clean, re.IGNORECASE)
             tbl = m.group(1) if m else ""
+
             async def _run_pragma():
-                async with libsql_client.create_client(_url_turso_https(), auth_token=st.secrets["TURSO_AUTH_TOKEN"]) as client:
+                async with libsql_client.create_client(_url_turso_https(), auth_token=_token_turso()) as client:
                     return await client.execute(f"PRAGMA table_info({tbl})")
+
             res = _rodar_async(_run_pragma())
-            self._cols = [c_.name if hasattr(c_, "name") else str(c_) for c_ in res.columns]
+            self._cols = _extrair_nomes_colunas(res)
             self._rows = [tuple(r_) for r_ in res.rows]
             return self
 
         s_prep, p_prep = self._preparar_sql(sql, params)
+
         async def _run_q():
-            async with libsql_client.create_client(_url_turso_https(), auth_token=st.secrets["TURSO_AUTH_TOKEN"]) as client:
+            async with libsql_client.create_client(_url_turso_https(), auth_token=_token_turso()) as client:
                 return await client.execute(s_prep, p_prep)
+
         res = _rodar_async(_run_q())
-        self._cols = [c_.name if hasattr(c_, "name") else str(c_) for c_ in res.columns]
+        self._cols = _extrair_nomes_colunas(res)
         self._rows = [tuple(r_) for r_ in res.rows]
-        self.lastrowid = res.last_insert_rowid
+        self.lastrowid = getattr(res, "last_insert_rowid", None)
         return self
+
     def fetchone(self):
         return self._rows[0] if self._rows else None
 
@@ -237,7 +260,7 @@ if not st.session_state.loja_ativa:
                                 nome_exibicao TEXT,
                                 senha_hash TEXT
                             )''')
-            self._cols = [c_.name if hasattr(c_, "name") else str(c_) for c_ in res.columns]
+            c_tmp.execute("SELECT nome_exibicao, senha_hash FROM config_loja WHERE loja_id = ?", (loja_id,))
             reg = c_tmp.fetchone()
 
             if reg is None:
@@ -376,7 +399,8 @@ if not ativo:
         else:
             st.error("❌ Token inválido. Verifique o código informado.")
     st.stop()
-    # --- CABEÇALHO DA LOJA E LOGOUT ---
+
+# --- CABEÇALHO DA LOJA E LOGOUT ---
 top_l1, top_l2 = st.columns([4, 1])
 top_l1.caption(f"🏪 Loja: **{st.session_state.get('loja_nome_exibicao', st.session_state.loja_ativa)}**")
 if top_l2.button("🚪 Sair", use_container_width=True):
@@ -473,7 +497,7 @@ if menu == "💰 Frente de Caixa (Vender)":
                     st.warning("Nenhum produto encontrado com esse nome ou código.")
                 else:
                     opcoes_prod = [
-                        f"#{int(r['id'])} - {r['nome']} (R$ {float(r['preco']):.2f}/{'kg' if r['por_peso'] == 1 else 'un'})"
+                        f"#{int(r['id'])} - {r['nome']} (R$ {float(r['preco']):.2f}/{'kg' if int(r['por_peso']) == 1 else 'un'})"
                         for _, r in df_filtrado.iterrows()
                     ]
                     escolha_label = st.selectbox(
@@ -957,7 +981,7 @@ elif menu == "📦 Produtos e Estoque":
             axis=1
         )
         st.dataframe(df_p_show[["Código", "nome", "Preço", "Tipo", "Estoque Atual"]], use_container_width=True, hide_index=True)
-        # ==========================================
+# ==========================================
 # 3. CADASTRO DE CLIENTES (FIADO)
 # ==========================================
 elif menu == "👤 Clientes (Fiado)":
@@ -1294,7 +1318,7 @@ elif menu == "🔑 Renovar Token":
     if st.button("Validar Token"):
         if novo_token == token_correto:
             nova_data = expira_dt + timedelta(days=30)
-            c.execute("UPDATE licenca SET expira_em = ? WHERE id = 1", (nova_data.strftime("%Y-%m-%d %H:%M:%S"),))
+            c.execute("UPDATE licenca SET expira_em = ? WHERE loja_id = ?", (nova_data.strftime("%Y-%m-%d %H:%M:%S"), st.session_state.loja_ativa))
             conn.commit()
             st.success(f"✅ Renovado! Nova validade: {nova_data.strftime('%d/%m/%Y')}")
         else:
