@@ -373,14 +373,17 @@ def init_db():
 init_db()
 
 # --- CONTROLE DE LICENÇA E TOKEN (3 DIAS GRÁTIS + RENOVAÇÃO 30 DIAS) ---
-def verificar_licenca():
-    c.execute("SELECT codigo_cliente, expira_em FROM licenca WHERE loja_id = ?", (st.session_state.loja_ativa,))
-    codigo_cliente, expira_str = c.fetchone()
-    expira_dt = datetime.strptime(expira_str, "%Y-%m-%d %H:%M:%S")
-    agora = datetime.now()
-    dias_restantes = (expira_dt - agora).days
-    token_esperado = codigo_cliente + (agora.month * 1000) + 30
-    return agora <= expira_dt, codigo_cliente, expira_dt, dias_restantes, token_esperado
+chave_sessao_loja = st.session_state.loja_ativa
+
+if st.session_state.get("init_db_loja") != chave_sessao_loja:
+    init_db()
+    st.session_state["init_db_loja"] = chave_sessao_loja
+
+if st.session_state.get("licenca_loja") != chave_sessao_loja:
+    st.session_state["licenca_loja"] = chave_sessao_loja
+    st.session_state["licenca_dados"] = verificar_licenca()
+
+ativo, codigo_cli, expira_dt, dias_rest, token_correto = st.session_state["licenca_dados"]
 
 ativo, codigo_cli, expira_dt, dias_rest, token_correto = verificar_licenca()
 
